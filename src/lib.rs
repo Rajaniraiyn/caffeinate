@@ -8,12 +8,27 @@
 //! drop(awake);
 //! # Ok::<(), std::io::Error>(())
 //! ```
+//!
+//! On Android and iOS only [`Request::acquire`] and dropping the guard work;
+//! see the README for each platform's limits.
 
-#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
-compile_error!("caffeinate supports Windows, macOS, and Linux");
+#[cfg(not(any(
+    windows,
+    target_os = "macos",
+    target_os = "linux",
+    target_os = "android",
+    target_os = "ios"
+)))]
+compile_error!("caffeinate supports Windows, macOS, Linux, Android, and iOS");
+
+#[cfg(all(feature = "cli", any(target_os = "android", target_os = "ios")))]
+compile_error!("The cli feature is desktop-only; disable default features on Android and iOS");
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[path = "unix/mod.rs"]
+mod platform;
+#[cfg(any(target_os = "android", target_os = "ios"))]
+#[path = "mobile/mod.rs"]
 mod platform;
 #[cfg(windows)]
 #[path = "windows/mod.rs"]
@@ -87,6 +102,7 @@ impl Request {
         self.timeout.filter(|duration| !duration.is_zero())
     }
 
+    #[cfg_attr(target_os = "ios", allow(dead_code))]
     fn keep_idle(&self) -> bool {
         self.idle || !(self.display || self.system || self.user_active || self.disk)
     }

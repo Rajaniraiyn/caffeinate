@@ -113,6 +113,26 @@ let awake = caffeinate::Request::default().acquire()?;
 drop(awake);
 ```
 
+### Android and iOS
+
+The library builds for Android and iOS with `default-features = false`; the
+CLI is desktop-only. On these platforms only `acquire()` and dropping the guard
+hold and release power requests. Waiting on a process or child is unavailable
+and returns `io::ErrorKind::Unsupported`. `wait()` and timeouts work. Guards are
+reference counted, so one guard never clears another's hold.
+
+| Request | Android | iOS |
+| --- | --- | --- |
+| Idle `idle` | `PowerManager` partial wake lock, tag `caffeinate` | `UIApplication.idleTimerDisabled` |
+| Display `display` | `FLAG_KEEP_SCREEN_ON` on the current activity's window | `UIApplication.idleTimerDisabled` |
+| System `system` | Partial wake lock | Unsupported |
+| User activity, disk | Unsupported | Unsupported |
+
+Android needs `<uses-permission android:name="android.permission.WAKE_LOCK" />`
+in the app manifest and an `ndk-context` whose context is the current activity.
+iOS holds only while the app is in the foreground; background execution is out
+of scope.
+
 ## License
 
 [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE).
