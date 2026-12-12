@@ -40,6 +40,13 @@ jobs:
           rustup toolchain install 1.91.0 --profile minimal
           cargo +1.91.0 test --locked --no-default-features
 
+      - name: Check the Android and iOS library builds
+        if: runner.os == 'Linux'
+        run: |
+          rustup target add --toolchain stable aarch64-linux-android aarch64-apple-ios
+          cargo +stable check --locked --no-default-features --target aarch64-linux-android
+          cargo +stable check --locked --no-default-features --target aarch64-apple-ios
+
       - name: Check Linux desktop D-Bus calls
         if: runner.os == 'Linux'
         run: dbus-run-session -- cargo +stable test --locked --lib platform::power -- --ignored --test-threads=1

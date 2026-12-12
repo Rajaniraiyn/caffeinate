@@ -5,7 +5,13 @@
 [![License: MIT or Apache-2.0](https://img.shields.io/badge/license-MIT%20or%20Apache--2.0-blue.svg)](#license)
 
 Keep your computer awake from the command line. Prevent idle sleep, keep the
-display on, or hold a power request while a command or process runs.
+display on, or hold a power request while a command or process runs. The Rust
+library also holds an Android or iOS device awake while an app works.
+
+| | Windows | macOS | Linux | Android | iOS |
+| --- | --- | --- | --- | --- | --- |
+| Command line | ✓ | ✓ | ✓ | — | — |
+| Rust library | ✓ | ✓ | ✓ | ✓ | ✓ foreground only |
 
 [Download caffeinate](#install) · [Run with mise](#mise)
 
@@ -34,6 +40,9 @@ over `-w`. If a timeout expires first, the command keeps running and
 caffeinate still returns its exit status.
 
 ## Platform support
+
+The tables below are the command line's, on the desktops. The library's Android
+and iOS support is [below](#android-and-ios).
 
 ✓ Supported · △ Depends on power, session services, or kernel version · — Unavailable
 

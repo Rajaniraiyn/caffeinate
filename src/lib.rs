@@ -1,4 +1,4 @@
-//! Keep a computer awake with the operating system's power APIs.
+//! Keep a computer or phone awake with the operating system's power APIs, on Windows, macOS, Linux, Android and iOS.
 //!
 //! ```no_run
 //! use caffeinate::Request;
