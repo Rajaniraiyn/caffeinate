@@ -1,4 +1,7 @@
-use crate::cli::Options;
+use crate::{
+    cli::Options,
+    terminal::{self, State},
+};
 use caffeinate::Request;
 use std::{
     ffi::OsString,
@@ -30,21 +33,40 @@ fn execute(options: &Options, command: &[OsString]) -> io::Result<i32> {
     request.timeout = options.timeout();
 
     let Some((program, args)) = command.split_first() else {
-        match options.wait {
+        // A lone activity signal ends in five seconds, so it has nothing to report.
+        let brief = options.user_active
+            && !(options.display || options.idle || options.system || options.disk)
+            && options.wait.is_none()
+            && request.timeout.is_none();
+        if !brief {
+            terminal::announce(options);
+        }
+        let result = match options.wait {
             Some(pid) => request
                 .wait_for_process(pid)
-                .map_err(|error| io::Error::other(format!("watching process {pid}: {error}")))?,
-            None => request.acquire()?.wait()?,
-        }
-        return Ok(0);
+                .map_err(|error| io::Error::other(format!("watching process {pid}: {error}"))),
+            None => request.acquire().and_then(|inhibitor| inhibitor.wait()),
+        };
+        terminal::finish(match &result {
+            Ok(()) => State::Done,
+            Err(_) => State::Error,
+        });
+        return result.map(|()| 0);
     };
 
     let inhibitor = request.acquire()?;
     protect_terminal()
         .map_err(|error| io::Error::other(format!("setting up terminal controls: {error}")))?;
-    let mut child = match Command::new(program).args(args).spawn() {
+    let mut launch = Command::new(program);
+    launch.args(args);
+    if options.resumable && terminal::announce_command(options, command) {
+        // The terminal brings back this wrapper, which starts the command again.
+        launch.env_remove(terminal::TOKEN);
+    }
+    let mut child = match launch.spawn() {
         Ok(child) => child,
         Err(error) => {
+            terminal::forget_command();
             eprintln!(
                 "caffeinate: could not start {}: {error}",
                 Path::new(program).display()
@@ -57,7 +79,12 @@ fn execute(options: &Options, command: &[OsString]) -> io::Result<i32> {
     }
     child
         .wait()
-        .map(exit_status)
+        .map(|status| {
+            if !hung_up(status) {
+                terminal::forget_command();
+            }
+            exit_status(status)
+        })
         .map_err(|error| io::Error::other(format!("waiting for the command: {error}")))
 }
 
@@ -107,6 +134,22 @@ fn launch_status(error: &io::Error) -> i32 {
     #[cfg(unix)]
     {
         if missing { 127 } else { 126 }
+    }
+}
+
+/// Whether the command may have ended because its terminal did. The terminal
+/// then still needs the resume command. It drops it on its own otherwise.
+fn hung_up(status: ExitStatus) -> bool {
+    #[cfg(unix)]
+    {
+        use signal_hook::consts::{SIGHUP, SIGTERM};
+        use std::os::unix::process::ExitStatusExt;
+        matches!(status.signal(), Some(SIGHUP | SIGTERM))
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::STATUS_CONTROL_C_EXIT;
+        status.code() == Some(STATUS_CONTROL_C_EXIT)
     }
 }
 

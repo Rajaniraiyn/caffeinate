@@ -9,20 +9,22 @@ repository = "https://github.com/Rajaniraiyn/caffeinate"
 
 [features]
 default = ["cli"]
-cli = ["dep:signal-hook", "dep:usage-rs"]
+cli = ["dep:libc", "dep:sha2", "dep:signal-hook", "dep:usage-rs", "rustix/termios"]
 
 [[bin]]
 name = "caffeinate"
 required-features = ["cli"]
 
 [dependencies]
-usage-rs = { version = "7.4", optional = true, default-features = false, features = ["help", "diagnostics"] }
+sha2 = { version = "0.11", default-features = false, optional = true }
+usage-rs = { version = "7.6", optional = true, default-features = false, features = ["help", "diagnostics"] }
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 rustix = { version = "1.1", default-features = false, features = ["std", "event", "process"] }
 
 [target.'cfg(unix)'.dependencies]
-signal-hook = { version = "0.4", optional = true, default-features = false }
+libc = { version = "0.2", optional = true, default-features = false }
+signal-hook = { version = "0.4", optional = true, default-features = false, features = ["iterator"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2-core-foundation = { version = "0.3", default-features = false, features = ["alloc", "CFString"] }
