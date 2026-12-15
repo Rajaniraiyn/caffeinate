@@ -25,10 +25,13 @@ impl Assertion {
             )
         };
         if result != 0 {
-            return Err(io::Error::other(format!(
-                "could not create {kind} assertion (IOKit {:#010x})",
-                result as u32
-            )));
+            return Err(crate::failure(
+                io::ErrorKind::Other,
+                format!(
+                    "could not create {kind} assertion (IOKit {:#010x})",
+                    result as u32
+                ),
+            ));
         }
         Ok(Self(id))
     }

@@ -84,7 +84,7 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: manifests
-      - name: Install libdbus headers
+      - name: Install libdbus for the tests
         if: runner.os == 'Linux' && !matrix.musl
         run: |
           # Nothing here comes from Microsoft's repository, and its outages fail the update.
@@ -106,30 +106,19 @@ jobs:
               "$binary" -it1
             fi
           fi
-      - name: Build and test on Alpine
+      - name: Build and test a static binary
         if: matrix.musl
         run: |
-          docker run --rm -v "$PWD:/src" -w /src -e TARGET \
-            -e RELEASE_TOOLCHAIN -e CFLAGS=-fstack-protector-strong \
-            -e CFLAGS_aarch64_unknown_linux_musl=-mno-outline-atomics \
-            rust:1-alpine3.21 sh -ec '
-              apk add --no-cache bash build-base
-              bash .github/scripts/build-release.sh
-              RUSTFLAGS="-C target-feature=+crt-static" cargo test --locked --target "$TARGET"
-              release="target/$TARGET/release"
-              "$release/caffeinate" --help
-              for dbus in "$CARGO_HOME"/registry/src/*/libdbus-sys-*/vendor/dbus; do
-                crate=$(basename "$(dirname "$(dirname "$dbus")")")
-                version=${crate#libdbus-sys-}
-                printf "This distribution includes libdbus under AFL-2.1.\nSource: https://crates.io/api/v1/crates/libdbus-sys/%s/download\n\n" "$version"
-                cat "$dbus/COPYING"
-              done > "$release/LICENSE-dbus.txt"
-            '
-          if readelf -l -d "target/$TARGET/release/caffeinate" | grep -E 'INTERP|NEEDED'; then
+          rustup toolchain install stable --profile minimal --target "$TARGET"
+          bash .github/scripts/build-release.sh
+          cargo +stable test --locked --target "$TARGET"
+          binary="./target/$TARGET/release/caffeinate"
+          if readelf -l -d "$binary" | grep -E 'INTERP|NEEDED'; then
             echo 'Expected a static musl binary' >&2
             exit 1
           fi
-          sudo -- "./target/$TARGET/release/caffeinate" -it1
+          docker run --rm -v "$PWD:/src:ro" -w /src alpine:3.21 "$binary" --help
+          sudo -- "$binary" -it1
       - name: Package binary
         run: |
           mkdir -p dist
@@ -142,12 +131,11 @@ jobs:
               (cd "$release" && python -m zipfile -c "../../../dist/$name.zip" caffeinate.exe LICENSE-MIT LICENSE-APACHE)
               ;;
             linux|macos)
-              files=(caffeinate)
               case "$TARGET" in
-                *-musl) name="$name-musl"; files+=(LICENSE-dbus.txt) ;;
+                *-musl) name="$name-musl" ;;
                 *-gnu) name="$name-glibc" ;;
               esac
-              tar -czf "dist/$name.tar.gz" LICENSE-MIT LICENSE-APACHE -C "$release" "${files[@]}"
+              tar -czf "dist/$name.tar.gz" LICENSE-MIT LICENSE-APACHE -C "$release" caffeinate
               ;;
           esac
       - name: Build Debian and RPM packages
@@ -158,7 +146,7 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends rpm
           binary="$PWD/target/$TARGET/release/caffeinate"
-          bash .github/packaging/linux.sh "$binary" "${TAG#v}" "$(dirname "$binary")/LICENSE-dbus.txt" "$PWD/dist"
+          bash .github/packaging/linux.sh "$binary" "${TAG#v}" "$PWD/dist"
           mv dist/*.deb "dist/caffeinate-linux-$ARCH.deb"
           mv dist/*.rpm "dist/caffeinate-linux-$ARCH.rpm"
 

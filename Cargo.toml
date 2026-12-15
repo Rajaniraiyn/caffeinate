@@ -9,22 +9,21 @@ repository = "https://github.com/Rajaniraiyn/caffeinate"
 
 [features]
 default = ["cli"]
-cli = ["dep:libc", "dep:sha2", "dep:signal-hook", "dep:usage-rs", "rustix/termios"]
+cli = ["dep:lexopt", "dep:libc", "dep:sha2", "rustix/termios"]
 
 [[bin]]
 name = "caffeinate"
 required-features = ["cli"]
 
 [dependencies]
+lexopt = { version = "0.3", optional = true }
 sha2 = { version = "0.11", default-features = false, optional = true }
-usage-rs = { version = "7.6", optional = true, default-features = false, features = ["help", "diagnostics"] }
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 rustix = { version = "1.1", default-features = false, features = ["std", "event", "process"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = { version = "0.2", optional = true, default-features = false }
-signal-hook = { version = "0.4", optional = true, default-features = false, features = ["iterator"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2-core-foundation = { version = "0.3", default-features = false, features = ["alloc", "CFString"] }
@@ -40,11 +39,11 @@ objc2 = { version = "0.6", default-features = false, features = ["std"] }
 objc2-foundation = { version = "0.3", default-features = false, features = ["std"] }
 objc2-ui-kit = { version = "0.3", default-features = false, features = ["std", "UIApplication", "UIResponder"] }
 
-[target.'cfg(all(target_os = "linux", not(target_env = "musl")))'.dependencies]
-dbus = { version = "0.9", default-features = false, features = ["stdfd"] }
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1.1", default-features = false, features = ["net"] }
 
-[target.'cfg(all(target_os = "linux", target_env = "musl"))'.dependencies]
-dbus = { version = "0.9", default-features = false, features = ["stdfd", "vendored"] }
+[target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dev-dependencies]
+dbus = { version = "0.9", default-features = false, features = ["stdfd"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", default-features = false, features = [

@@ -108,6 +108,9 @@ pub(crate) fn wait(
         WAIT_TIMEOUT => Ok(false),
         WAIT_FAILED => Err(io::Error::last_os_error()),
         event if event == WAIT_OBJECT_0 + 1 && changed.is_some() => Ok(false),
-        event => Err(io::Error::other(format!("Unexpected wait result {event}."))),
+        event => Err(crate::failure(
+            io::ErrorKind::Other,
+            format!("Unexpected wait result {event}."),
+        )),
     }
 }

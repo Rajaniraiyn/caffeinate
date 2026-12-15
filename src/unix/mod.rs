@@ -1,3 +1,5 @@
+#[cfg(target_os = "linux")]
+mod bus;
 #[cfg_attr(target_os = "macos", path = "macos.rs")]
 #[cfg_attr(target_os = "linux", path = "dbus.rs")]
 mod power;
@@ -18,7 +20,7 @@ fn checked_pid(pid: u32) -> io::Result<Pid> {
     i32::try_from(pid)
         .ok()
         .and_then(Pid::from_raw)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "PID is out of range"))
+        .ok_or_else(|| crate::failure(io::ErrorKind::InvalidInput, "PID is out of range"))
 }
 
 pub(crate) fn update(power: &mut Power, _: &Request, active: bool) -> io::Result<()> {

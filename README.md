@@ -120,7 +120,7 @@ Display behavior depends on the desktop session.
 | Debian and Ubuntu | [DEB][deb-x64] | [DEB][deb-arm64] |
 | Fedora and other RPM-based distributions | [RPM][rpm-x64] | [RPM][rpm-arm64] |
 | Linux static, including Alpine | [musl][musl-x64] | [musl][musl-arm64] |
-| Linux with glibc 2.35+ and libdbus | [glibc][glibc-x64] | [glibc][glibc-arm64] |
+| Linux with glibc 2.35+ | [glibc][glibc-x64] | [glibc][glibc-arm64] |
 
 The MSI adds caffeinate to your user PATH. Open a new terminal after
 installation. Install a downloaded Linux package with
@@ -140,7 +140,6 @@ mise use -g github:Rajaniraiyn/caffeinate
 ### Cargo
 
 Build with stable Rust 1.91 or newer. Windows requires the MSVC build tools.
-Linux requires `pkg-config` and libdbus headers for glibc, or a C compiler for musl.
 
 ```sh
 cargo install --locked --git https://github.com/Rajaniraiyn/caffeinate

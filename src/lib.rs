@@ -35,7 +35,8 @@ mod platform;
 mod platform;
 
 use std::{
-    io,
+    borrow::Cow,
+    fmt, io,
     num::NonZeroU32,
     process::Child,
     time::{Duration, Instant},
@@ -71,7 +72,7 @@ impl Request {
     pub fn acquire(self) -> io::Result<Inhibitor> {
         #[cfg(not(target_os = "macos"))]
         if self.disk {
-            return Err(io::Error::new(
+            return Err(failure(
                 io::ErrorKind::Unsupported,
                 "Disk idle requests are unavailable.",
             ));
@@ -186,6 +187,27 @@ impl Inhibitor {
             }
         }
     }
+}
+
+/// The message of an error.
+///
+/// A boxed string would do, but formatting one for debugging needs Unicode
+/// tables, which the compiler cannot leave out of small binaries.
+#[cfg_attr(target_os = "ios", allow(dead_code))]
+#[derive(Debug)]
+struct Message(Cow<'static, str>);
+
+impl fmt::Display for Message {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Message {}
+
+#[cfg_attr(target_os = "ios", allow(dead_code))]
+fn failure(kind: io::ErrorKind, message: impl Into<Cow<'static, str>>) -> io::Error {
+    io::Error::new(kind, Message(message.into()))
 }
 
 pub(crate) enum Target<'a> {

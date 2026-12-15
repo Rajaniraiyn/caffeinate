@@ -21,7 +21,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install libdbus headers
+      - name: Install libdbus for the tests
         if: runner.os == 'Linux'
         run: |
           # Nothing here comes from Microsoft's repository, and its outages fail the update.

@@ -48,9 +48,9 @@ impl PowerSource {
         let id = {
             let mut subscriptions = subscriptions();
             let id = subscriptions.next;
-            subscriptions.next = id
-                .checked_add(1)
-                .ok_or_else(|| io::Error::other("Power notification IDs exhausted."))?;
+            subscriptions.next = id.checked_add(1).ok_or_else(|| {
+                crate::failure(io::ErrorKind::Other, "Power notification IDs exhausted.")
+            })?;
             subscriptions.events.push((id, Arc::clone(&event)));
             id
         };
@@ -120,7 +120,10 @@ unsafe extern "system" fn power_changed(context: *const c_void, _: u32, _: *cons
 
 pub fn reset_display_timer() -> io::Result<()> {
     if unsafe { SetThreadExecutionState(ES_DISPLAY_REQUIRED) } == 0 {
-        return Err(io::Error::other("Resetting the display idle timer failed."));
+        return Err(crate::failure(
+            io::ErrorKind::Other,
+            "Resetting the display idle timer failed.",
+        ));
     }
     Ok(())
 }

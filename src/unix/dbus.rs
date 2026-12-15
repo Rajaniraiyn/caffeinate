@@ -1,11 +1,7 @@
+use super::bus::{Arg, Call, Connection, Error};
 use crate::Request;
-use dbus::blocking::{BlockingSender, Connection};
-use dbus::channel::Sender;
-use dbus::{Error, Message};
-use std::time::Duration;
 use std::{io, os::fd::OwnedFd};
 
-const BUS_TIMEOUT: Duration = Duration::from_secs(2);
 const APP: &str = "caffeinate";
 const REASON: &str = "Prevent idle sleep";
 
@@ -42,35 +38,36 @@ impl Power {
 }
 
 fn inhibit_system(what: &str) -> io::Result<OwnedFd> {
-    let connection = Connection::new_system()
-        .map_err(|error| bus_error(error, "connecting to the system bus"))?;
-    request_system(&connection, what)
+    let mut connection =
+        Connection::system().map_err(|error| bus_error(error, "connecting to the system bus"))?;
+    request_system(&mut connection, what)
         .map_err(|error| bus_error(error, "requesting a sleep inhibitor"))
 }
 
-fn request_system(connection: &Connection, what: &str) -> Result<OwnedFd, Error> {
-    let call = |name, path, interface| {
-        connection.with_proxy(name, path, BUS_TIMEOUT).method_call(
+fn request_system(connection: &mut Connection, what: &str) -> Result<OwnedFd, Error> {
+    let mut call = |service, path, interface| {
+        let call = Call {
+            service,
+            path,
             interface,
-            "Inhibit",
-            (what, APP, REASON, "block"),
-        )
+            method: "Inhibit",
+            start: true,
+        };
+        let reply = connection.call(&call, &[what, APP, REASON, "block"].map(Arg::Text))?;
+        Ok(reply.file()?)
     };
     match call(
         "org.freedesktop.login1",
         "/org/freedesktop/login1",
         "org.freedesktop.login1.Manager",
     ) {
-        Ok((fd,)) => return Ok(fd),
-        Err(error) if missing_endpoint(&error) => (),
-        Err(error) => return Err(error),
+        Err(error) if missing_endpoint(&error) => call(
+            "org.freedesktop.ConsoleKit",
+            "/org/freedesktop/ConsoleKit/Manager",
+            "org.freedesktop.ConsoleKit.Manager",
+        ),
+        result => result,
     }
-    let (fd,) = call(
-        "org.freedesktop.ConsoleKit",
-        "/org/freedesktop/ConsoleKit/Manager",
-        "org.freedesktop.ConsoleKit.Manager",
-    )?;
-    Ok(fd)
 }
 
 fn missing_endpoint(error: &Error) -> bool {
@@ -100,9 +97,12 @@ fn bus_error(error: Error, operation: &str) -> io::Error {
             | "org.freedesktop.DBus.Error.TimedOut",
         ) => TimedOut,
         _ if missing_endpoint(&error) => Unsupported,
-        _ => Other,
+        _ => match &error {
+            Error::Io(error) => error.kind(),
+            Error::Reply { .. } => Other,
+        },
     };
-    io::Error::new(kind, format!("{operation}: {error}"))
+    crate::failure(kind, format!("{operation}: {error}"))
 }
 
 const SCREENSAVER: &str = "org.freedesktop.ScreenSaver";
@@ -111,7 +111,7 @@ const XFCE: &str = "org.xfce.ScreenSaver";
 const MATE: &str = "org.mate.ScreenSaver";
 
 fn inhibit_display(wake_display: bool) -> io::Result<Connection> {
-    let connection = Connection::new_session()
+    let mut connection = Connection::session()
         .map_err(|error| bus_error(error, "connecting to the desktop session"))?;
     for (name, path) in [
         (XFCE, "/org/xfce/ScreenSaver"),
@@ -120,39 +120,33 @@ fn inhibit_display(wake_display: bool) -> io::Result<Connection> {
         (SCREENSAVER, "/ScreenSaver"),
         (GNOME, "/org/gnome/SessionManager"),
     ] {
-        let proxy = connection.with_proxy(name, path, BUS_TIMEOUT);
-        let result: Result<(u32,), _> = match name {
+        let inhibit = Call {
+            service: name,
+            path,
+            interface: name,
+            method: "Inhibit",
             // Use private desktop interfaces only when their service is already running.
-            XFCE | MATE => {
-                let mut request = Message::method_call(
-                    &proxy.destination,
-                    &proxy.path,
-                    &name.into(),
-                    &"Inhibit".into(),
-                )
-                .append2(APP, REASON);
-                request.set_auto_start(false);
-                connection
-                    .send_with_reply_and_block(request, BUS_TIMEOUT)
-                    .and_then(|reply| reply.read_all())
-            }
-            GNOME => proxy.method_call(name, "Inhibit", (APP, 0u32, REASON, 8u32)),
-            _ => proxy.method_call(name, "Inhibit", (APP, REASON)),
+            start: !matches!(name, XFCE | MATE),
         };
+        let idle = [APP, REASON].map(Arg::Text);
+        let gnome = [
+            Arg::Text(APP),
+            Arg::Number(0),
+            Arg::Text(REASON),
+            Arg::Number(8),
+        ];
+        let args = if name == GNOME { &gnome[..] } else { &idle[..] };
+        let result = connection
+            .call(&inhibit, args)
+            .and_then(|reply| Ok(reply.number()?));
         match result {
             Ok(_) => {
                 if wake_display && name != GNOME {
-                    let mut message = Message::method_call(
-                        &proxy.destination,
-                        &proxy.path,
-                        &name.into(),
-                        &"SimulateUserActivity".into(),
-                    );
-                    message.set_no_reply(true);
-                    message.set_auto_start(false);
-                    if connection.send(message).is_ok() {
-                        let _ = connection.channel().read_write(Some(Duration::ZERO));
-                    }
+                    let _ = connection.notify(&Call {
+                        method: "SimulateUserActivity",
+                        start: false,
+                        ..inhibit
+                    });
                 }
                 // The inhibitor belongs to this private bus connection. Closing
                 // it releases the request without a second synchronous call.
@@ -162,15 +156,17 @@ fn inhibit_display(wake_display: bool) -> io::Result<Connection> {
             Err(error) => return Err(bus_error(error, name)),
         }
     }
-    Err(io::Error::new(
+    Err(crate::failure(
         io::ErrorKind::Unsupported,
         "no desktop idle-inhibit service responded",
     ))
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_env = "gnu"))]
 mod tests {
-    use super::*;
+    // The reference implementation plays the services.
+    use super::{Connection as Client, *};
+    use dbus::blocking::Connection;
     use dbus::channel::{MatchingReceiver, Sender};
     use dbus::message::MatchRule;
     use std::{
@@ -179,12 +175,17 @@ mod tests {
         process::{Command, Stdio},
         sync::mpsc,
         thread,
-        time::Instant,
+        time::{Duration, Instant},
     };
+
+    const BUS_TIMEOUT: Duration = Duration::from_secs(2);
 
     #[test]
     fn access_denied_is_not_a_missing_endpoint() {
-        let error = Error::new_custom("org.freedesktop.DBus.Error.AccessDenied", "denied");
+        let error = Error::Reply {
+            name: "org.freedesktop.DBus.Error.AccessDenied".into(),
+            message: "denied".into(),
+        };
         assert!(!missing_endpoint(&error));
         assert_eq!(
             bus_error(error, "sleep").kind(),
@@ -223,7 +224,9 @@ mod tests {
                             }
                             _ => panic!("unexpected method {method}"),
                         }
-                        record.send(method).unwrap();
+                        record
+                            .send((method, message.sender().unwrap().to_string()))
+                            .unwrap();
                         true
                     }),
                 );
@@ -235,24 +238,26 @@ mod tests {
             });
             started.recv_timeout(BUS_TIMEOUT).unwrap();
             let lock = inhibit_display(true).unwrap();
-            let client = lock.unique_name().to_string();
-            drop(lock);
-            for method in ["Inhibit", "SimulateUserActivity"] {
-                assert_eq!(calls.recv_timeout(BUS_TIMEOUT).unwrap(), method);
-            }
+            let (method, client) = calls.recv_timeout(BUS_TIMEOUT).unwrap();
+            assert_eq!(method, "Inhibit");
+            let (method, _) = calls.recv_timeout(BUS_TIMEOUT).unwrap();
+            assert_eq!(method, "SimulateUserActivity");
             let observer = Connection::new_session().unwrap();
             let bus =
                 observer.with_proxy("org.freedesktop.DBus", "/org/freedesktop/DBus", BUS_TIMEOUT);
-            let deadline = Instant::now() + BUS_TIMEOUT;
-            while bus
-                .method_call::<(bool,), _, _, _>(
+            let connected = || {
+                bus.method_call::<(bool,), _, _, _>(
                     "org.freedesktop.DBus",
                     "NameHasOwner",
                     (client.as_str(),),
                 )
                 .unwrap()
-                == (true,)
-            {
+                .0
+            };
+            assert!(connected());
+            drop(lock);
+            let deadline = Instant::now() + BUS_TIMEOUT;
+            while connected() {
                 assert!(
                     Instant::now() < deadline,
                     "the inhibitor's bus connection stayed open"
@@ -274,7 +279,7 @@ mod tests {
             .unwrap();
             assert!(child.stdin.is_some());
             assert_eq!(child.wait().unwrap().code(), Some(37));
-            assert_eq!(calls.recv_timeout(BUS_TIMEOUT).unwrap(), "Inhibit");
+            assert_eq!(calls.recv_timeout(BUS_TIMEOUT).unwrap().0, "Inhibit");
             finished.send(()).unwrap();
             server.join().unwrap();
         }
@@ -322,7 +327,7 @@ mod tests {
             server.channel().flush();
         });
         started.recv_timeout(BUS_TIMEOUT).unwrap();
-        let request = request_system(&Connection::new_session().unwrap(), "sleep:idle").unwrap();
+        let request = request_system(&mut Client::session().unwrap(), "sleep:idle").unwrap();
         worker.join().unwrap();
         drop(request);
         assert_eq!(observer.read(&mut [0]).unwrap(), 0);

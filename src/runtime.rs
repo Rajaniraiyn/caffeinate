@@ -23,7 +23,7 @@ pub fn run(options: &Options, command: &[OsString]) -> i32 {
     })
 }
 
-fn execute(options: &Options, command: &[OsString]) -> io::Result<i32> {
+fn execute(options: &Options, command: &[OsString]) -> Result<i32, String> {
     let mut request = Request::default();
     request.display = options.display;
     request.idle = options.idle;
@@ -44,8 +44,11 @@ fn execute(options: &Options, command: &[OsString]) -> io::Result<i32> {
         let result = match options.wait {
             Some(pid) => request
                 .wait_for_process(pid)
-                .map_err(|error| io::Error::other(format!("watching process {pid}: {error}"))),
-            None => request.acquire().and_then(|inhibitor| inhibitor.wait()),
+                .map_err(|error| format!("watching process {pid}: {error}")),
+            None => request
+                .acquire()
+                .and_then(|inhibitor| inhibitor.wait())
+                .map_err(|error| error.to_string()),
         };
         terminal::finish(match &result {
             Ok(()) => State::Done,
@@ -54,9 +57,8 @@ fn execute(options: &Options, command: &[OsString]) -> io::Result<i32> {
         return result.map(|()| 0);
     };
 
-    let inhibitor = request.acquire()?;
-    protect_terminal()
-        .map_err(|error| io::Error::other(format!("setting up terminal controls: {error}")))?;
+    let inhibitor = request.acquire().map_err(|error| error.to_string())?;
+    protect_terminal().map_err(|error| format!("setting up terminal controls: {error}"))?;
     let mut launch = Command::new(program);
     launch.args(args);
     if options.resumable && terminal::announce_command(options, command) {
@@ -85,21 +87,16 @@ fn execute(options: &Options, command: &[OsString]) -> io::Result<i32> {
             }
             exit_status(status)
         })
-        .map_err(|error| io::Error::other(format!("waiting for the command: {error}")))
+        .map_err(|error| format!("waiting for the command: {error}"))
 }
 
 #[cfg(unix)]
 fn protect_terminal() -> io::Result<()> {
-    use signal_hook::{
-        consts::{SIGINT, SIGQUIT},
-        flag,
-    };
-    use std::sync::Arc;
-
-    let caught = Arc::default();
-    // The child receives these signals independently as part of the foreground job.
-    for signal in [SIGINT, SIGQUIT] {
-        flag::register(signal, Arc::clone(&caught))?;
+    // The child receives these signals independently as part of the foreground
+    // job. Unlike an ignored signal, a handled one is reset for the child.
+    extern "C" fn leave_to_child(_: libc::c_int) {}
+    for signal in [libc::SIGINT, libc::SIGQUIT] {
+        terminal::handle(signal, leave_to_child, libc::SA_RESTART)?;
     }
     Ok(())
 }
@@ -142,9 +139,8 @@ fn launch_status(error: &io::Error) -> i32 {
 fn hung_up(status: ExitStatus) -> bool {
     #[cfg(unix)]
     {
-        use signal_hook::consts::{SIGHUP, SIGTERM};
         use std::os::unix::process::ExitStatusExt;
-        matches!(status.signal(), Some(SIGHUP | SIGTERM))
+        matches!(status.signal(), Some(libc::SIGHUP | libc::SIGTERM))
     }
     #[cfg(windows)]
     {
