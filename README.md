@@ -176,6 +176,7 @@ reference counted, so one guard never clears another's hold.
 
 Android needs `<uses-permission android:name="android.permission.WAKE_LOCK" />`
 in the app manifest and an `ndk-context` whose context is the current activity.
+Without the permission, `acquire()` returns `io::ErrorKind::PermissionDenied`.
 iOS holds only while the app is in the foreground; background execution is out
 of scope.
 
