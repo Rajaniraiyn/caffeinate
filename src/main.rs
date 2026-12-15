@@ -1,5 +1,6 @@
 mod cli;
 mod runtime;
+mod terminal;
 
 fn main() {
     use std::io::{self, Write};

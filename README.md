@@ -33,11 +33,48 @@ caffeinate -i -w 1234          # Stay awake until process 1234 exits
 | `-m`, `--disk` | Prevent disk idle sleep on macOS. |
 | `-t`, `--timeout SECONDS` | Release the request after this many seconds. Zero means no timeout. |
 | `-w`, `--wait PID` | Release the request when a process exits. |
+| `--resumable` | Let the terminal run a wrapped command again after the terminal restarts. |
 | `-h`, `--help` | Show usage. |
+| `-V`, `--version` | Show the version. |
 
 Press Ctrl+C to end a standalone request. A wrapped command takes precedence
 over `-w`. If a timeout expires first, the command keeps running and
 caffeinate still returns its exit status.
+
+## Terminal integration
+
+In a terminal that supports them, caffeinate uses two protocols:
+
+- [Program status](https://www.superlogical.com/rex/docs/build/program-status) (OSC 7501)
+  shows that caffeinate is working, and when a timeout or a watched process has
+  ended. [Are we OSC 7501 yet?](https://areweosc7501yet.com/) lists the terminals.
+- [Program resume](https://www.superlogical.com/rex/docs/build/program-resume) (OSC 7577)
+  lets a terminal such as [Rex](https://www.superlogical.com/rex) bring caffeinate
+  back after a restart, with the same options. A timeout keeps its original end.
+
+| Started as | After the terminal restarts |
+| --- | --- |
+| `caffeinate -d -t 3600` | Resumes for the time that is left |
+| `caffeinate -i --resumable -- npm run dev` | Runs the command again in the same directory |
+| `caffeinate -i -- make` | Does not resume, because running a command twice may be unsafe |
+| `caffeinate -w 1234` | Does not resume, because another process may have that PID |
+
+The terminal decides what it resumes. Rex needs a rule in its
+[`init.lua`](https://www.superlogical.com/rex/docs/customize/resume-rules):
+
+```lua
+rex.set("resume.trust.caffeinate", {
+  command = { "caffeinate", "--resume", rex.match.name },
+})
+-- Each wrapped command needs its own rule.
+rex.set("resume.trust.caffeinate-dev", {
+  command = { "caffeinate", "--resume", rex.match.name, "--", "npm", "run", "dev" },
+})
+```
+
+A wrapped command reports its own status. caffeinate reports nothing as a
+background job, or when standard error is not a terminal, so `2>/dev/null`
+turns the reports off.
 
 ## Platform support
 

@@ -24,6 +24,8 @@ jobs:
       - name: Install libdbus headers
         if: runner.os == 'Linux'
         run: |
+          # Nothing here comes from Microsoft's repository, and its outages fail the update.
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.*
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends libdbus-1-dev pkg-config strace
 
@@ -77,3 +79,8 @@ jobs:
           status=0
           "${run[@]}" -it1 /bin/sh -c 'sleep 2; exit 37' || status=$?
           test "$status" -eq 37
+
+      - name: Check terminal reports
+        if: runner.os != 'Windows'
+        run: |
+          ${{ runner.os == 'Linux' && 'sudo' || '' }} python3 .github/scripts/check-terminal.py target/release/caffeinate
