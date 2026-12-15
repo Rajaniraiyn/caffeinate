@@ -12,7 +12,7 @@ use crate::cli::Options;
 use sha2::{Digest, Sha256};
 use std::{
     ffi::OsString,
-    fmt::Write as _,
+    fmt::{self, Write as _},
     io::{self, IsTerminal, Write as _},
     sync::OnceLock,
     time::UNIX_EPOCH,
@@ -21,10 +21,13 @@ use std::{
 /// The secret a terminal shares to authenticate resume commands. Never write it out.
 pub const TOKEN: &str = "OSC7577_TOKEN";
 
+/// Leaves room in a sequence for the status, the other keys, and the hash.
+const MAX_KEYS: usize = Sequence::CAPACITY - 512;
+
 static REPORT: OnceLock<Report> = OnceLock::new();
 
 struct Report {
-    /// What caffeinate is doing, unless a command owns the terminal's status.
+    /// What caffeinate is doing, in base64. A command owns the terminal's status.
     message: Option<String>,
     resume: Option<Resume>,
 }
@@ -60,7 +63,7 @@ pub fn announce(options: &Options) {
         None
     };
     let report = Report {
-        message: Some(message),
+        message: accepts_status().then(|| base64(message.as_bytes())),
         resume,
     };
     if io::stderr().is_terminal() && REPORT.set(report).is_ok() {
@@ -96,27 +99,63 @@ pub fn forget_command() {
     send(State::Done);
 }
 
+/// Signal handlers call this, so it must not allocate or take a lock.
 fn send(state: State) {
     if let Some(report) = REPORT.get() {
-        let _ = write(&report.sequence(state));
+        let mut sequence = Sequence::new();
+        if report.render(state, &mut sequence).is_ok() {
+            let _ = write(sequence.as_bytes());
+        }
+    }
+}
+
+/// Text built in place. The protocols promise room for 2048 bytes per report.
+struct Sequence {
+    bytes: [u8; Self::CAPACITY],
+    length: usize,
+}
+
+impl Sequence {
+    const CAPACITY: usize = 4096;
+
+    fn new() -> Self {
+        Self {
+            bytes: [0; Self::CAPACITY],
+            length: 0,
+        }
+    }
+
+    fn as_bytes(&self) -> &[u8] {
+        &self.bytes[..self.length]
+    }
+}
+
+impl fmt::Write for Sequence {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        let end = self.length + text.len();
+        self.bytes
+            .get_mut(self.length..end)
+            .ok_or(fmt::Error)?
+            .copy_from_slice(text.as_bytes());
+        self.length = end;
+        Ok(())
     }
 }
 
 impl Report {
-    fn sequence(&self, state: State) -> String {
-        let mut text = String::new();
-        if let Some(message) = self.message.as_deref().filter(|_| accepts_status()) {
+    fn render(&self, state: State, out: &mut Sequence) -> fmt::Result {
+        if let Some(message) = &self.message {
             let name = match state {
                 State::Working => "working",
                 State::Done => "done",
                 State::Error => "error",
                 State::Idle => "idle",
             };
-            let _ = write!(text, "\x1b]7501;state={name}:app=caffeinate");
+            write!(out, "\x1b]7501;state={name}:app=caffeinate")?;
             if matches!(state, State::Working) {
-                let _ = write!(text, ":msg={}", base64(message.as_bytes()));
+                write!(out, ":msg={message}")?;
             }
-            text.push_str("\x1b\\");
+            out.write_str("\x1b\\")?;
         }
         if let Some(resume) = &self.resume {
             let keys = match state {
@@ -124,14 +163,9 @@ impl Report {
                 _ => "clear=1",
             };
             let time = UNIX_EPOCH.elapsed().unwrap_or_default().as_secs();
-            text.push_str(&resume_sequence(
-                std::process::id(),
-                time,
-                keys,
-                &resume.token,
-            ));
+            resume_sequence(out, std::process::id(), time, keys, &resume.token)?;
         }
-        text
+        Ok(())
     }
 }
 
@@ -172,17 +206,29 @@ fn resume_keys(argv: &[OsString], directory: Option<&OsString>) -> Option<String
     if let Some(directory) = directory {
         let _ = write!(keys, ":cwd={}", encode(directory)?);
     }
-    Some(keys)
+    // A command that does not fit is not reported.
+    (keys.len() <= MAX_KEYS).then_some(keys)
 }
 
-fn resume_sequence(pid: u32, time: u64, keys: &str, token: &str) -> String {
-    let body = format!("pid={pid}:time={time}:{keys}");
-    let mut sequence = format!("\x1b]7577;{body}:mac=");
-    for byte in Sha256::digest(format!("{body}:{token}")) {
-        let _ = write!(sequence, "{byte:02x}");
+fn resume_sequence(
+    out: &mut Sequence,
+    pid: u32,
+    time: u64,
+    keys: &str,
+    token: &str,
+) -> fmt::Result {
+    out.write_str("\x1b]7577;")?;
+    let start = out.length;
+    write!(out, "pid={pid}:time={time}:{keys}")?;
+    let mut hash = Sha256::new();
+    hash.update(&out.bytes[start..out.length]);
+    hash.update(b":");
+    hash.update(token);
+    out.write_str(":mac=")?;
+    for byte in hash.finalize() {
+        write!(out, "{byte:02x}")?;
     }
-    sequence.push_str("\x1b\\");
-    sequence
+    out.write_str("\x1b\\")
 }
 
 fn base64(bytes: &[u8]) -> String {
@@ -214,17 +260,21 @@ fn accepts_status() -> bool {
 }
 
 #[cfg(unix)]
-fn write(text: &str) -> io::Result<()> {
-    let mut stderr = io::stderr().lock();
+fn write(text: &[u8]) -> io::Result<()> {
+    use std::{fs::File, mem::ManuallyDrop, os::fd::FromRawFd};
+
+    // SAFETY: Standard error stays open, because this is never dropped. It skips
+    // the lock of `io::stderr`, which the code that a signal interrupted may hold.
+    let mut stderr = ManuallyDrop::new(unsafe { File::from_raw_fd(libc::STDERR_FILENO) });
     // A background job would replace the reports of the shell's other jobs.
-    if rustix::termios::tcgetpgrp(&stderr)? == rustix::process::getpgrp() {
-        stderr.write_all(text.as_bytes())?;
+    if rustix::termios::tcgetpgrp(&*stderr)? == rustix::process::getpgrp() {
+        stderr.write_all(text)?;
     }
     Ok(())
 }
 
 #[cfg(windows)]
-fn write(text: &str) -> io::Result<()> {
+fn write(text: &[u8]) -> io::Result<()> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::System::Console::{
         ENABLE_PROCESSED_OUTPUT, ENABLE_VIRTUAL_TERMINAL_PROCESSING, GetConsoleMode, SetConsoleMode,
@@ -241,7 +291,7 @@ fn write(text: &str) -> io::Result<()> {
     if sequences != mode && unsafe { SetConsoleMode(console, sequences) } == 0 {
         return Err(io::Error::last_os_error());
     }
-    let result = stderr.write_all(text.as_bytes());
+    let result = stderr.write_all(text);
     if sequences != mode {
         unsafe { SetConsoleMode(console, mode) };
     }
@@ -252,35 +302,53 @@ fn write(text: &str) -> io::Result<()> {
 /// terminal closes, which is when the terminal needs it.
 #[cfg(unix)]
 fn watch_interrupts() {
-    use signal_hook::{
-        consts::{SIGCONT, SIGINT, SIGQUIT},
-        iterator::Signals,
-        low_level::emulate_default_handler,
-    };
+    extern "C" fn interrupted(signal: libc::c_int) {
+        send(State::Idle);
+        // The default action is back in place, so this ends the process.
+        unsafe { libc::raise(signal) };
+    }
+    extern "C" fn continued(_: libc::c_int) {
+        // The interrupted code may be about to read its own error.
+        let errno = unsafe { *errno() };
+        send(State::Working);
+        unsafe { *self::errno() = errno };
+    }
 
-    let mut signals = vec![SIGCONT];
-    // Scripts start background jobs with these signals ignored. Keep it that way.
-    signals.extend([SIGINT, SIGQUIT].into_iter().filter(|&signal| {
+    for signal in [libc::SIGINT, libc::SIGQUIT] {
         let mut action = std::mem::MaybeUninit::<libc::sigaction>::uninit();
         // SAFETY: A null action only reads the current one into `action`.
-        unsafe {
-            libc::sigaction(signal, std::ptr::null(), action.as_mut_ptr()) == 0
-                && action.assume_init().sa_sigaction != libc::SIG_IGN
+        let ignored = unsafe {
+            libc::sigaction(signal, std::ptr::null(), action.as_mut_ptr()) != 0
+                || action.assume_init().sa_sigaction == libc::SIG_IGN
+        };
+        // Scripts start background jobs with these signals ignored. Keep it that way.
+        if !ignored {
+            let _ = handle(signal, interrupted, libc::SA_RESETHAND | libc::SA_NODEFER);
         }
-    }));
-    let Ok(mut signals) = Signals::new(signals) else {
-        return;
-    };
-    std::thread::spawn(move || {
-        for signal in signals.forever() {
-            if signal == SIGCONT {
-                send(State::Working);
-            } else {
-                send(State::Idle);
-                let _ = emulate_default_handler(signal);
-            }
-        }
-    });
+    }
+    let _ = handle(libc::SIGCONT, continued, libc::SA_RESTART);
+}
+
+#[cfg(target_os = "linux")]
+use libc::__errno_location as errno;
+#[cfg(target_os = "macos")]
+use libc::__error as errno;
+
+/// Call `handler`, which must be async-signal-safe, when `signal` arrives.
+#[cfg(unix)]
+pub fn handle(
+    signal: libc::c_int,
+    handler: extern "C" fn(libc::c_int),
+    flags: libc::c_int,
+) -> io::Result<()> {
+    // SAFETY: Zero is a valid action with an empty mask.
+    let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+    action.sa_sigaction = handler as *const () as libc::sighandler_t;
+    action.sa_flags = flags;
+    if unsafe { libc::sigaction(signal, &action, std::ptr::null_mut()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 #[cfg(windows)]
@@ -328,8 +396,10 @@ mod tests {
                 "c30603369f98fef581a4098be889175b0c74f0641e49f8b25f4326cb38f97c93",
             ),
         ] {
+            let mut sequence = Sequence::new();
+            resume_sequence(&mut sequence, 74877, 1_795_543_200, &keys, TOKEN).unwrap();
             assert_eq!(
-                resume_sequence(74877, 1_795_543_200, &keys, TOKEN),
+                str::from_utf8(sequence.as_bytes()).unwrap(),
                 format!("\x1b]7577;pid=74877:time=1795543200:{keys}:mac={mac}\x1b\\")
             );
         }
@@ -347,6 +417,22 @@ mod tests {
     }
 
     #[test]
+    fn the_longest_reported_command_fits() {
+        let keys = |length| resume_keys(&["a".repeat(length).into()], None);
+        let longest = keys(MAX_KEYS / 4 * 3 - 6).unwrap();
+        assert!(longest.len() > 2048);
+        let report = Report {
+            message: Some("m".repeat(100)),
+            resume: Some(Resume {
+                token: "t".repeat(64),
+                keys: longest,
+            }),
+        };
+        assert!(report.render(State::Working, &mut Sequence::new()).is_ok());
+        assert!(keys(4096).is_none());
+    }
+
+    #[test]
     fn withdraws_the_resume_command_without_repeating_the_token() {
         let report = Report {
             message: None,
@@ -355,9 +441,14 @@ mod tests {
                 keys: "argv=YQ==".into(),
             }),
         };
-        assert!(report.sequence(State::Working).contains(":argv=YQ==:mac="));
+        let sequence = |state| {
+            let mut sequence = Sequence::new();
+            report.render(state, &mut sequence).unwrap();
+            String::from_utf8(sequence.as_bytes().to_vec()).unwrap()
+        };
+        assert!(sequence(State::Working).contains(":argv=YQ==:mac="));
         for state in [State::Done, State::Error, State::Idle] {
-            let sequence = report.sequence(state);
+            let sequence = sequence(state);
             assert!(sequence.contains(":clear=1:mac=") && !sequence.contains("argv"));
             assert!(!sequence.contains(TOKEN));
         }

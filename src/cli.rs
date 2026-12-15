@@ -1,73 +1,69 @@
-#[cfg(windows)]
-use std::borrow::Cow;
-#[cfg(windows)]
-use std::ffi::OsStr;
-use std::ffi::OsString;
-use std::fmt;
-use std::num::NonZeroU32;
-use std::str::FromStr;
-use std::time::{Duration, UNIX_EPOCH};
-use usage_rs::embedded::{Exit, Outcome};
-use usage_rs::{Cli, Error, Event, Parser};
+use std::{
+    borrow::Cow,
+    ffi::{OsStr, OsString},
+    fmt,
+    num::NonZeroU32,
+    str::FromStr,
+    time::{Duration, UNIX_EPOCH},
+};
 
-/// Keep your computer awake from the command line.
-#[derive(Cli, Debug)]
-#[usage(
-    bin = "caffeinate",
-    version,
-    unknown_flags = "error",
-    disable_help_subcommand
-)]
-#[cfg_attr(windows, usage(after_help = "Slash switches are case-insensitive."))]
+const VERSION: &str = concat!("caffeinate ", env!("CARGO_PKG_VERSION"), "\n");
+const HELP: &str = "\
+Keep your computer awake from the command line.
+
+Usage: caffeinate [FLAGS] [COMMAND] [ARGUMENT]...
+
+Arguments:
+  [COMMAND]                Command to run while the request is active.
+  [ARGUMENT]...            Arguments passed through to the command.
+
+Flags:
+  -d, --display            Keep the display on and prevent idle sleep.
+  -i, --idle               Prevent idle sleep. This is the default.
+  -s, --system             Request system sleep inhibition.
+  -u, --user-active        Keep the display active for five seconds or for the
+                           specified timeout.
+  -t, --timeout <SECONDS>  Release the request after this many seconds. Zero
+                           means no timeout.
+  -w, --wait <PID>         Stop when this process exits. A command takes
+                           precedence.
+  -m, --disk               Prevent disk idle sleep where supported.
+      --resumable          Let the terminal run the command again after the
+                           terminal restarts.
+  -h, --help               Print help
+  -V, --version            Print version
+";
+const SLASHES: &str = if cfg!(windows) {
+    "\nSlash switches are case-insensitive.\n"
+} else {
+    ""
+};
+
+#[derive(Debug, Default)]
 pub struct Options {
-    /// Keep the display on and prevent idle sleep.
-    #[usage(short, long)]
     pub display: bool,
-
-    /// Prevent idle sleep. This is the default.
-    #[usage(short, long)]
     pub idle: bool,
-
-    /// Request system sleep inhibition.
-    #[usage(short, long)]
     pub system: bool,
-
-    /// Keep the display active for five seconds or for the specified timeout.
-    #[usage(short, long)]
     pub user_active: bool,
-
-    /// Release the request after this many seconds. Zero means no timeout.
-    #[usage(short = 't', long, value_name = "SECONDS")]
-    timeout: Option<u64>,
-
-    /// Stop when this process exits. A command takes precedence.
-    #[usage(short, long, value_name = "PID")]
-    pub wait: Option<NonZeroU32>,
-
-    /// Prevent disk idle sleep where supported.
-    #[usage(short = 'm', long)]
     pub disk: bool,
-
-    /// Let the terminal run the command again after the terminal restarts.
-    #[usage(long)]
+    /// Report the command, so the terminal can run it again.
     pub resumable: bool,
+    pub wait: Option<NonZeroU32>,
+    timeout: Option<u64>,
+    /// When a request that the terminal brought back ends, as Unix time.
+    until: Option<u64>,
+}
 
-    /// Continue a request that a terminal saved.
-    #[usage(long, value_name = "REQUEST", hide)]
-    resume: Option<Saved>,
-
-    /// Command to run while the request is active.
-    #[usage(double_dash = "automatic", value_name = "COMMAND")]
-    _command: Option<OsString>,
-
-    /// Arguments passed through to the command.
-    #[usage(double_dash = "preserve", value_name = "ARGUMENT")]
-    _arguments: Vec<OsString>,
+/// Text to print instead of holding a request.
+#[derive(Debug, PartialEq)]
+pub enum Exit {
+    Output(String),
+    Usage(String),
 }
 
 /// A request as one word, such as `display.system.until-1795543200`. Terminals
 /// that match resume commands against rules can allow it with a single pattern.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Default)]
 pub struct Saved {
     idle: bool,
     display: bool,
@@ -103,7 +99,7 @@ impl fmt::Display for Saved {
 }
 
 impl FromStr for Saved {
-    type Err = String;
+    type Err = ();
 
     fn from_str(text: &str) -> Result<Self, Self::Err> {
         let mut saved = Self::default();
@@ -115,10 +111,8 @@ impl FromStr for Saved {
                 "user-active" => saved.user_active = true,
                 "disk" => saved.disk = true,
                 _ => {
-                    let until = word
-                        .strip_prefix("until-")
-                        .and_then(|time| time.parse().ok());
-                    saved.until = Some(until.ok_or_else(|| format!("unknown request {word:?}"))?);
+                    let until = word.strip_prefix("until-").ok_or(())?;
+                    saved.until = Some(until.parse().map_err(drop)?);
                 }
             }
         }
@@ -132,7 +126,7 @@ impl Options {
             .timeout
             .filter(|&seconds| seconds != 0)
             .map(Duration::from_secs);
-        let until = self.resume.and_then(|saved| saved.until).map(|until| {
+        let until = self.until.map(|until| {
             // Zero means no timeout, so an expired request keeps a moment.
             Duration::from_secs(until)
                 .saturating_sub(UNIX_EPOCH.elapsed().unwrap_or_default())
@@ -145,7 +139,6 @@ impl Options {
     pub fn save(&self) -> Saved {
         let now = UNIX_EPOCH.elapsed().unwrap_or_default().as_secs();
         let timeout = self.timeout.filter(|&seconds| seconds != 0);
-        let until = self.resume.and_then(|saved| saved.until);
         Saved {
             idle: self.idle,
             display: self.display,
@@ -155,58 +148,86 @@ impl Options {
             until: timeout
                 .map(|seconds| now.saturating_add(seconds))
                 .into_iter()
-                .chain(until)
+                .chain(self.until)
                 .min(),
         }
     }
 
-    fn restore(mut self) -> Self {
-        if let Some(saved) = self.resume {
-            self.idle |= saved.idle;
-            self.display |= saved.display;
-            self.system |= saved.system;
-            self.user_active |= saved.user_active;
-            self.disk |= saved.disk;
-            self.resumable = true;
-        }
-        self
+    fn restore(&mut self, saved: Saved) {
+        self.idle |= saved.idle;
+        self.display |= saved.display;
+        self.system |= saved.system;
+        self.user_active |= saved.user_active;
+        self.disk |= saved.disk;
+        self.until = saved.until;
+        self.resumable = true;
     }
 }
 
-pub fn parse(args: &[OsString]) -> Outcome<(Options, &[OsString])> {
-    #[cfg(windows)]
-    let normalized: Vec<_> = args.iter().map(|arg| slash_switch(arg)).collect();
-    #[cfg(windows)]
-    let words: Vec<_> = normalized.iter().map(Cow::as_ref).collect();
-    #[cfg(not(windows))]
-    let words: Vec<_> = args.iter().map(OsString::as_os_str).collect();
-    let mut parser = Parser::new(Options::command(), &words);
-    let mut count = 0;
-    while let Some(Ok(event)) = parser.next_event() {
-        count += usize::from(matches!(event, Event::Arg { .. }));
+/// Parse the options, and return the command that follows them unchanged.
+pub fn parse(args: &[OsString]) -> Result<(Options, &[OsString]), Exit> {
+    use lexopt::Arg::{Long, Short, Value};
+
+    let mut options = Options::default();
+    // Only options are read from the normalized words.
+    let mut parser = lexopt::Parser::from_args(args.iter().map(|arg| slash_switch(arg)));
+    loop {
+        let Some(arg) = parser.next().map_err(syntax)? else {
+            return Ok((options, &[]));
+        };
+        match arg {
+            Short('d') | Long("display") => options.display = true,
+            Short('i') | Long("idle") => options.idle = true,
+            Short('s') | Long("system") => options.system = true,
+            Short('u') | Long("user-active") => options.user_active = true,
+            Short('m') | Long("disk") => options.disk = true,
+            Long("resumable") => options.resumable = true,
+            Short('t') | Long("timeout") => {
+                options.timeout = Some(value(&mut parser, "--timeout")?);
+            }
+            Short('w') | Long("wait") => options.wait = Some(value(&mut parser, "--wait")?),
+            // A terminal runs this to continue a request it saved.
+            Long("resume") => options.restore(value(&mut parser, "--resume")?),
+            Short('h') | Long("help") => {
+                return Err(Exit::Output([VERSION, HELP, SLASHES].concat()));
+            }
+            Short('V') | Long("version") => return Err(Exit::Output(VERSION.into())),
+            Value(_) => {
+                let rest = parser.raw_args().map_err(syntax)?.count();
+                return Ok((options, &args[args.len() - rest - 1..]));
+            }
+            _ => return Err(usage(arg.unexpected())),
+        }
     }
-    // Parse only the options. The declared trailing arguments locate the original
-    // command without converting or copying its arguments.
-    let command_start = args.len() - count;
-    let options = &words[..command_start];
-    match Options::parse_from(options) {
-        Ok(options) => Outcome::Parsed((options.restore(), &args[command_start..])),
-        Err(Error::Help { cmd, long }) => Outcome::Exit(Exit {
-            text: Options::render_help(cmd, long).unwrap_or_default(),
-            stderr: false,
-            code: 0,
-        }),
-        Err(Error::Version { .. }) => Outcome::Exit(Exit {
-            text: concat!("caffeinate ", env!("CARGO_PKG_VERSION"), "\n").into(),
-            stderr: false,
-            code: 0,
-        }),
-        Err(error) => Outcome::Exit(Exit {
-            text: Options::render_failure(options, &error),
-            stderr: true,
-            code: 2,
-        }),
+}
+
+fn value<T: FromStr>(parser: &mut lexopt::Parser, option: &str) -> Result<T, Exit> {
+    let value = parser.value().map_err(syntax)?;
+    let value = value.to_string_lossy();
+    value
+        .parse()
+        .map_err(|_| usage(format_args!("invalid value '{value}' for '{option}'")))
+}
+
+fn syntax(error: lexopt::Error) -> Exit {
+    match error {
+        // Its own message uses debug formatting, which release builds leave out.
+        lexopt::Error::UnexpectedValue { option, .. } => {
+            usage(format_args!("option '{option}' does not take a value"))
+        }
+        error => usage(error),
     }
+}
+
+fn usage(problem: impl fmt::Display) -> Exit {
+    Exit::Usage(format!(
+        "caffeinate: {problem}\nFor more information, try '--help'.\n"
+    ))
+}
+
+#[cfg(not(windows))]
+fn slash_switch(arg: &OsStr) -> Cow<'_, OsStr> {
+    Cow::Borrowed(arg)
 }
 
 #[cfg(windows)]
@@ -233,7 +254,7 @@ mod tests {
     #[test]
     fn accepts_short_bundles_and_long_flags() {
         let args = ["-disum", "--wait", "32", "-t2", "--timeout=16"].map(OsString::from);
-        let (options, command) = parse(&args).parsed().unwrap();
+        let (options, command) = parse(&args).unwrap();
         assert!(
             options.display
                 && options.idle
@@ -244,7 +265,7 @@ mod tests {
         assert_eq!(options.timeout(), Some(Duration::from_secs(16)));
         assert_eq!(options.wait.map(NonZeroU32::get), Some(32));
         assert!(command.is_empty());
-        assert!(parse(&[]).parsed().is_some());
+        assert!(parse(&[]).is_ok());
     }
 
     #[test]
@@ -262,26 +283,26 @@ mod tests {
             use std::os::unix::ffi::OsStringExt;
             args.push(OsString::from_vec(vec![0xff]));
         }
-        let (options, command) = parse(&args).parsed().unwrap();
+        let (options, command) = parse(&args).unwrap();
         assert!(options.display);
         assert_eq!(command, &args[2..]);
 
         let args = ["tool.exe", "--", "/?", "/d"].map(OsString::from);
-        assert_eq!(parse(&args).parsed().unwrap().1, &args);
+        assert_eq!(parse(&args).unwrap().1, &args);
     }
 
     #[cfg(unix)]
     #[test]
     fn accepts_absolute_command_paths() {
         let args = ["/bin/sh", "-c", "exit 7"].map(OsString::from);
-        assert_eq!(parse(&args).parsed().unwrap().1, &args);
+        assert_eq!(parse(&args).unwrap().1, &args);
     }
 
     #[cfg(windows)]
     #[test]
     fn accepts_slash_switches() {
         let args = ["/DISPLAY", "/T", "2", "/WAIT", "32"].map(OsString::from);
-        let (options, _) = parse(&args).parsed().unwrap();
+        let (options, _) = parse(&args).unwrap();
         assert!(options.display);
         assert_eq!(options.timeout(), Some(Duration::from_secs(2)));
         assert_eq!(options.wait.map(NonZeroU32::get), Some(32));
@@ -291,7 +312,7 @@ mod tests {
     fn continues_a_saved_request() {
         let options = |args: &[&str]| {
             let args: Vec<_> = args.iter().map(OsString::from).collect();
-            parse(&args).parsed().unwrap().0
+            parse(&args).unwrap().0
         };
         for (args, saved) in [
             (&[][..], "idle"),
@@ -318,45 +339,67 @@ mod tests {
 
         for invalid in ["", "display.", "until-", "until-x", "other"] {
             let args = ["--resume".into(), invalid.into()];
-            assert_eq!(parse(&args).exit().unwrap().code, 2, "{invalid}");
+            assert!(matches!(parse(&args), Err(Exit::Usage(_))), "{invalid}");
         }
     }
 
     #[test]
-    fn prints_the_version() {
-        let args = ["--version".into()];
-        let outcome = parse(&args);
-        let exit = outcome.exit().unwrap();
-        assert_eq!((exit.code, exit.stderr), (0, false));
-        assert!(exit.text.contains(env!("CARGO_PKG_VERSION")));
-    }
-
-    #[test]
-    fn uses_generated_help_and_diagnostics() {
-        let help = ["--help", "-h"];
+    fn prints_help_and_the_version() {
+        let output = |args: &[&str]| {
+            let args: Vec<_> = args.iter().map(OsString::from).collect();
+            match parse(&args) {
+                Err(Exit::Output(text)) => text,
+                other => panic!("{args:?} gave {other:?}"),
+            }
+        };
         #[cfg(windows)]
-        let help = ["/?", "/HELP", help[0], help[1]];
-        for help in help {
-            let args = [help.into()];
-            let outcome = parse(&args);
-            let exit = outcome.exit().unwrap();
-            assert_eq!(exit.code, 0, "{help}");
-            assert!(!exit.stderr && exit.text.contains("--timeout"));
-        }
-        for (switch, value) in [
-            ("--wait", "0"),
-            ("--wait", "4294967296"),
-            ("-w", "-1"),
-            ("--timeout", "bad"),
-            ("-t", "-1"),
-            ("-t", "7seconds"),
-            ("-t", "0x10"),
+        assert!(output(&["/?"]) == output(&["/HELP"]) && output(&["/h"]).contains("Slash"));
+        assert_eq!(output(&["-V"]), output(&["--version"]));
+        assert_eq!(output(&["-t", "1", "--help"]), output(&["-dh"]));
+        let help = output(&["-h"]);
+        assert!(help.starts_with(&output(&["-V"])));
+        assert!(
+            help.lines()
+                .all(|line| line.len() <= 80 && line.trim_end() == line)
+        );
+    }
+
+    #[test]
+    fn accepts_every_way_to_give_a_value() {
+        for args in [
+            &["-t2"][..],
+            &["-t=2"],
+            &["-dt", "2"],
+            &["--timeout=2"],
+            &["-t9", "-t", "+02"],
         ] {
-            let args = [switch.into(), value.into()];
-            let outcome = parse(&args);
-            let exit = outcome.exit().unwrap();
-            assert_eq!(exit.code, 2, "{switch} {value}");
-            assert!(exit.stderr);
+            let args: Vec<_> = args.iter().map(OsString::from).collect();
+            let (options, command) = parse(&args).unwrap();
+            assert_eq!(options.timeout(), Some(Duration::from_secs(2)), "{args:?}");
+            assert!(command.is_empty());
+        }
+    }
+
+    #[test]
+    fn rejects_what_it_does_not_understand() {
+        for args in [
+            &["--wait", "0"][..],
+            &["--wait", "4294967296"],
+            &["-w", "-1"],
+            &["-w"],
+            &["--timeout", "bad"],
+            &["--timeout=", "1"],
+            &["-t", "-1"],
+            &["-t", "7seconds"],
+            &["-t", "0x10"],
+            &["-ti", "1"],
+            &["--time", "1"],
+            &["-x"],
+            &["--idle=1"],
+            &["-i", "--bogus", "make"],
+        ] {
+            let args: Vec<_> = args.iter().map(OsString::from).collect();
+            assert!(matches!(parse(&args), Err(Exit::Usage(_))), "{args:?}");
         }
     }
 }

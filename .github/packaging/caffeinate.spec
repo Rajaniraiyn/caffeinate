@@ -7,7 +7,7 @@ Name: caffeinate
 Version: %{package_version}
 Release: 1
 Summary: Keep your computer awake from the command line
-License: (MIT OR Apache-2.0) AND AFL-2.1
+License: MIT OR Apache-2.0
 URL: https://github.com/Rajaniraiyn/caffeinate
 AutoReq: no
 
@@ -17,7 +17,7 @@ Keep the computer awake while a command runs or until a timeout.
 %install
 install -Dm755 "%{binary}" "%{buildroot}%{_bindir}/caffeinate"
 install -Dm644 -t "%{buildroot}%{_licensedir}/%{name}" \
-  "%{project_dir}/LICENSE-MIT" "%{project_dir}/LICENSE-APACHE" "%{dbus_license}"
+  "%{project_dir}/LICENSE-MIT" "%{project_dir}/LICENSE-APACHE"
 
 %files
 %{_bindir}/caffeinate
